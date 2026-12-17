@@ -133,6 +133,12 @@ static void te_free_parameters(te_expr *n) {
 
 
 void te_free(te_expr *n) {
+    if (!n) return;
+    if (TYPE_MASK(n->type) == 2) {
+        free((void *)n->function);
+        free(n);
+        return;
+    }
     te_free_parameters(n);
     free(n);
 }
@@ -631,10 +637,444 @@ static te_expr *binary(state *s, int prec) {
 #define M(e) te_eval(n->parameters[e])
 
 
+
+/* --- Direct-Threaded Accumulator Bytecode VM (ABI-compatible with tinyexpr.h) --- */
+enum { TE_BYTECODE = 2 };
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(TE_NO_COMPUTED_GOTO)
+#define TE_USE_THREADED_VM 1
+#else
+#define TE_USE_THREADED_VM 0
+#endif
+
+enum {
+    BC_HALT = 0,
+    BC_FIRST_CONST,
+    BC_FIRST_VAR,
+    BC_FIRST_FUNC0,
+    BC_FIRST_CLOS0,
+    BC_CONST,
+    BC_VAR,
+    BC_ADD, BC_SUB, BC_MUL, BC_DIV, BC_MOD, BC_POW,
+    BC_ADD_C, BC_SUB_C, BC_RSUB_C, BC_MUL_C, BC_DIV_C, BC_RDIV_C, BC_POW_C,
+    BC_ADD_V, BC_SUB_V, BC_MUL_V, BC_DIV_V,
+    BC_NEG, BC_FABS, BC_SQRT, BC_SIN, BC_COS, BC_EXP, BC_LOG, BC_LOG10, BC_FLOOR, BC_CEIL,
+    BC_COMMA,
+    BC_GT, BC_GE, BC_LT, BC_LE, BC_EQ, BC_NEQ, BC_AND, BC_OR,
+    BC_NOT, BC_NOTNOT, BC_NEG_NOT, BC_NEG_NOTNOT,
+    BC_FUNC0, BC_FUNC1, BC_FUNC2, BC_FUNC3, BC_FUNC4, BC_FUNC5, BC_FUNC6, BC_FUNC7,
+    BC_CLOS0, BC_CLOS1, BC_CLOS2, BC_CLOS3, BC_CLOS4, BC_CLOS5, BC_CLOS6, BC_CLOS7,
+    BC_OP_COUNT
+};
+
+typedef union te_bc_val {
+    double imm;
+    const double *var;
+    const void *fn;
+    void *ctx;
+} te_bc_val;
+
+typedef struct te_bc_op {
+#if TE_USE_THREADED_VM
+    const void *target;
+#else
+    unsigned char op;
+#endif
+    te_bc_val u;
+} te_bc_op;
+
+typedef struct te_bc_prog {
+    int len;
+    int max_stack;
+    te_bc_op ops[];
+} te_bc_prog;
+
+typedef struct te_bc_builder {
+    int len;
+    int cap;
+    int max_stack;
+    int cur_stack;
+    unsigned char *opcodes;
+    te_bc_val *vals;
+} te_bc_builder;
+
+static int bc_emit(te_bc_builder *p, unsigned char op, te_bc_val val, int stack_delta) {
+    if (p->len >= p->cap) {
+        int ncap = p->cap ? p->cap * 2 : 32;
+        unsigned char *nop = (unsigned char *)realloc(p->opcodes, (size_t)ncap * sizeof(unsigned char));
+        if (!nop) return 0;
+        p->opcodes = nop;
+        te_bc_val *nval = (te_bc_val *)realloc(p->vals, (size_t)ncap * sizeof(te_bc_val));
+        if (!nval) return 0;
+        p->vals = nval;
+        p->cap = ncap;
+    }
+    p->opcodes[p->len] = op;
+    p->vals[p->len] = val;
+    p->len++;
+    p->cur_stack += stack_delta;
+    if (p->cur_stack > p->max_stack) p->max_stack = p->cur_stack;
+    return 1;
+}
+
+static int bc_compile_node(const te_expr *n, te_bc_builder *p) {
+    te_bc_val val;
+    memset(&val, 0, sizeof(val));
+    switch (TYPE_MASK(n->type)) {
+        case TE_CONSTANT:
+            val.imm = n->value;
+            return bc_emit(p, p->len == 0 ? BC_FIRST_CONST : BC_CONST, val, 1);
+        case TE_VARIABLE:
+            val.var = n->bound;
+            return bc_emit(p, p->len == 0 ? BC_FIRST_VAR : BC_VAR, val, 1);
+        case TE_FUNCTION0: case TE_FUNCTION1: case TE_FUNCTION2: case TE_FUNCTION3:
+        case TE_FUNCTION4: case TE_FUNCTION5: case TE_FUNCTION6: case TE_FUNCTION7: {
+            const int arity = ARITY(n->type);
+            const void *fn = n->function;
+            if (arity == 0) {
+                val.fn = fn;
+                return bc_emit(p, p->len == 0 ? BC_FIRST_FUNC0 : BC_FUNC0, val, 1);
+            }
+            if (arity == 2) {
+                const te_expr *lhs = (const te_expr *)n->parameters[0];
+                const te_expr *rhs = (const te_expr *)n->parameters[1];
+                const int ltype = TYPE_MASK(lhs->type);
+                const int rtype = TYPE_MASK(rhs->type);
+                if (rtype == TE_CONSTANT) {
+                    unsigned char fused = 0;
+                    if (fn == (const void *)add) fused = BC_ADD_C;
+                    else if (fn == (const void *)sub) fused = BC_SUB_C;
+                    else if (fn == (const void *)mul) fused = BC_MUL_C;
+                    else if (fn == (const void *)divide) fused = BC_DIV_C;
+                    else if (fn == (const void *)pow) fused = BC_POW_C;
+                    if (fused) {
+                        if (!bc_compile_node(lhs, p)) return 0;
+                        val.imm = rhs->value;
+                        return bc_emit(p, fused, val, 0);
+                    }
+                }
+                if (ltype == TE_CONSTANT) {
+                    unsigned char fused = 0;
+                    if (fn == (const void *)add) fused = BC_ADD_C;
+                    else if (fn == (const void *)mul) fused = BC_MUL_C;
+                    else if (fn == (const void *)sub) fused = BC_RSUB_C;
+                    else if (fn == (const void *)divide) fused = BC_RDIV_C;
+                    if (fused) {
+                        if (!bc_compile_node(rhs, p)) return 0;
+                        val.imm = lhs->value;
+                        return bc_emit(p, fused, val, 0);
+                    }
+                }
+                if (rtype == TE_VARIABLE) {
+                    unsigned char fused = 0;
+                    if (fn == (const void *)add) fused = BC_ADD_V;
+                    else if (fn == (const void *)sub) fused = BC_SUB_V;
+                    else if (fn == (const void *)mul) fused = BC_MUL_V;
+                    else if (fn == (const void *)divide) fused = BC_DIV_V;
+                    if (fused) {
+                        if (!bc_compile_node(lhs, p)) return 0;
+                        val.var = rhs->bound;
+                        return bc_emit(p, fused, val, 0);
+                    }
+                }
+            }
+            for (int i = 0; i < arity; ++i) {
+                if (!bc_compile_node((const te_expr *)n->parameters[i], p)) return 0;
+            }
+            if (arity == 1) {
+                unsigned char uop = 0;
+                if (fn == (const void *)negate) uop = BC_NEG;
+                else if (fn == (const void *)fabs) uop = BC_FABS;
+                else if (fn == (const void *)sqrt) uop = BC_SQRT;
+                else if (fn == (const void *)sin) uop = BC_SIN;
+                else if (fn == (const void *)cos) uop = BC_COS;
+                else if (fn == (const void *)exp) uop = BC_EXP;
+                else if (fn == (const void *)log) uop = BC_LOG;
+                else if (fn == (const void *)log10) uop = BC_LOG10;
+                else if (fn == (const void *)floor) uop = BC_FLOOR;
+                else if (fn == (const void *)ceil) uop = BC_CEIL;
+                else if (fn == (const void *)logical_not) uop = BC_NOT;
+                else if (fn == (const void *)logical_notnot) uop = BC_NOTNOT;
+                else if (fn == (const void *)negate_logical_not) uop = BC_NEG_NOT;
+                else if (fn == (const void *)negate_logical_notnot) uop = BC_NEG_NOTNOT;
+                if (uop) return bc_emit(p, uop, val, 0);
+            } else if (arity == 2) {
+                unsigned char bop = 0;
+                if (fn == (const void *)add) bop = BC_ADD;
+                else if (fn == (const void *)sub) bop = BC_SUB;
+                else if (fn == (const void *)mul) bop = BC_MUL;
+                else if (fn == (const void *)divide) bop = BC_DIV;
+                else if (fn == (const void *)fmod) bop = BC_MOD;
+                else if (fn == (const void *)pow) bop = BC_POW;
+                else if (fn == (const void *)comma) bop = BC_COMMA;
+                else if (fn == (const void *)greater) bop = BC_GT;
+                else if (fn == (const void *)greater_eq) bop = BC_GE;
+                else if (fn == (const void *)lower) bop = BC_LT;
+                else if (fn == (const void *)lower_eq) bop = BC_LE;
+                else if (fn == (const void *)equal) bop = BC_EQ;
+                else if (fn == (const void *)not_equal) bop = BC_NEQ;
+                else if (fn == (const void *)logical_and) bop = BC_AND;
+                else if (fn == (const void *)logical_or) bop = BC_OR;
+                if (bop) return bc_emit(p, bop, val, -1);
+            }
+            val.fn = fn;
+            return bc_emit(p, (unsigned char)(BC_FUNC0 + arity), val, 1 - arity);
+        }
+        case TE_CLOSURE0: case TE_CLOSURE1: case TE_CLOSURE2: case TE_CLOSURE3:
+        case TE_CLOSURE4: case TE_CLOSURE5: case TE_CLOSURE6: case TE_CLOSURE7: {
+            const int arity = ARITY(n->type);
+            const unsigned char op = (arity == 0 && p->len == 0)
+                ? BC_FIRST_CLOS0
+                : (unsigned char)(BC_CLOS0 + arity);
+            for (int i = 0; i < arity; ++i) {
+                if (!bc_compile_node((const te_expr *)n->parameters[i], p)) return 0;
+            }
+            val.fn = n->function;
+            if (!bc_emit(p, op, val, 1 - arity)) return 0;
+            te_bc_val ctxval;
+            memset(&ctxval, 0, sizeof(ctxval));
+            ctxval.ctx = n->parameters[arity];
+            return bc_emit(p, BC_HALT, ctxval, 0);
+        }
+        default:
+            return 0;
+    }
+}
+
+static double bc_eval_impl(const te_bc_prog *p, const void *const **out_table) {
+#if TE_USE_THREADED_VM
+    __extension__ static const void *const dispatch[BC_OP_COUNT] = {
+        &&L_HALT,
+        &&L_FIRST_CONST, &&L_FIRST_VAR, &&L_FIRST_FUNC0, &&L_FIRST_CLOS0,
+        &&L_CONST, &&L_VAR,
+        &&L_ADD, &&L_SUB, &&L_MUL, &&L_DIV, &&L_MOD, &&L_POW,
+        &&L_ADD_C, &&L_SUB_C, &&L_RSUB_C, &&L_MUL_C, &&L_DIV_C, &&L_RDIV_C, &&L_POW_C,
+        &&L_ADD_V, &&L_SUB_V, &&L_MUL_V, &&L_DIV_V,
+        &&L_NEG, &&L_FABS, &&L_SQRT, &&L_SIN, &&L_COS, &&L_EXP, &&L_LOG, &&L_LOG10, &&L_FLOOR, &&L_CEIL,
+        &&L_COMMA,
+        &&L_GT, &&L_GE, &&L_LT, &&L_LE, &&L_EQ, &&L_NEQ, &&L_AND, &&L_OR,
+        &&L_NOT, &&L_NOTNOT, &&L_NEG_NOT, &&L_NEG_NOTNOT,
+        &&L_FUNC0, &&L_FUNC1, &&L_FUNC2, &&L_FUNC3, &&L_FUNC4, &&L_FUNC5, &&L_FUNC6, &&L_FUNC7,
+        &&L_CLOS0, &&L_CLOS1, &&L_CLOS2, &&L_CLOS3, &&L_CLOS4, &&L_CLOS5, &&L_CLOS6, &&L_CLOS7
+    };
+    if (__builtin_expect(!p, 0)) {
+        if (out_table) *out_table = dispatch;
+        return 0.0;
+    }
+    double local_stk[64];
+    double *stk = local_stk;
+    if (__builtin_expect(p->max_stack > 64, 0)) {
+        stk = (double *)malloc((size_t)(p->max_stack + 1) * sizeof(double));
+        if (!stk) return NAN;
+    }
+    double *sp = stk;
+    double acc = 0.0;
+    const te_bc_op *ip = p->ops;
+    #define BC_NEXT() goto *(ip->target)
+    BC_NEXT();
+
+L_HALT:
+    if (__builtin_expect(stk != local_stk, 0)) free(stk);
+    return acc;
+L_FIRST_CONST: acc = ip->u.imm; ip++; BC_NEXT();
+L_FIRST_VAR:   acc = *ip->u.var; ip++; BC_NEXT();
+L_FIRST_FUNC0: acc = ((double(*)(void))ip->u.fn)(); ip++; BC_NEXT();
+L_FIRST_CLOS0: acc = ((double(*)(void*))ip->u.fn)(ip[1].u.ctx); ip += 2; BC_NEXT();
+L_CONST:   *sp++ = acc; acc = ip->u.imm; ip++; BC_NEXT();
+L_VAR:     *sp++ = acc; acc = *ip->u.var; ip++; BC_NEXT();
+L_ADD_C:   acc += ip->u.imm; ip++; BC_NEXT();
+L_SUB_C:   acc -= ip->u.imm; ip++; BC_NEXT();
+L_RSUB_C:  acc = ip->u.imm - acc; ip++; BC_NEXT();
+L_MUL_C:   acc *= ip->u.imm; ip++; BC_NEXT();
+L_DIV_C:   acc /= ip->u.imm; ip++; BC_NEXT();
+L_RDIV_C:  acc = ip->u.imm / acc; ip++; BC_NEXT();
+L_POW_C:   acc = pow(acc, ip->u.imm); ip++; BC_NEXT();
+L_ADD_V:   acc += *ip->u.var; ip++; BC_NEXT();
+L_SUB_V:   acc -= *ip->u.var; ip++; BC_NEXT();
+L_MUL_V:   acc *= *ip->u.var; ip++; BC_NEXT();
+L_DIV_V:   acc /= *ip->u.var; ip++; BC_NEXT();
+L_ADD:     acc = *--sp + acc; ip++; BC_NEXT();
+L_SUB:     acc = *--sp - acc; ip++; BC_NEXT();
+L_MUL:     acc = *--sp * acc; ip++; BC_NEXT();
+L_DIV:     acc = *--sp / acc; ip++; BC_NEXT();
+L_MOD:     acc = fmod(*--sp, acc); ip++; BC_NEXT();
+L_POW:     acc = pow(*--sp, acc); ip++; BC_NEXT();
+L_COMMA:   --sp; ip++; BC_NEXT();
+L_GT:      acc = (*--sp > acc); ip++; BC_NEXT();
+L_GE:      acc = (*--sp >= acc); ip++; BC_NEXT();
+L_LT:      acc = (*--sp < acc); ip++; BC_NEXT();
+L_LE:      acc = (*--sp <= acc); ip++; BC_NEXT();
+L_EQ:      acc = (*--sp == acc); ip++; BC_NEXT();
+L_NEQ:     acc = (*--sp != acc); ip++; BC_NEXT();
+L_AND:     { double lhs = *--sp; acc = (lhs != 0.0 && acc != 0.0); ip++; BC_NEXT(); }
+L_OR:      { double lhs = *--sp; acc = (lhs != 0.0 || acc != 0.0); ip++; BC_NEXT(); }
+L_NEG:     acc = -acc; ip++; BC_NEXT();
+L_FABS:    acc = fabs(acc); ip++; BC_NEXT();
+L_SQRT:    acc = sqrt(acc); ip++; BC_NEXT();
+L_SIN:     acc = sin(acc); ip++; BC_NEXT();
+L_COS:     acc = cos(acc); ip++; BC_NEXT();
+L_EXP:     acc = exp(acc); ip++; BC_NEXT();
+L_LOG:     acc = log(acc); ip++; BC_NEXT();
+L_LOG10:   acc = log10(acc); ip++; BC_NEXT();
+L_FLOOR:   acc = floor(acc); ip++; BC_NEXT();
+L_CEIL:    acc = ceil(acc); ip++; BC_NEXT();
+L_NOT:     acc = (acc == 0.0); ip++; BC_NEXT();
+L_NOTNOT:  acc = (acc != 0.0); ip++; BC_NEXT();
+L_NEG_NOT:    acc = -(acc == 0.0); ip++; BC_NEXT();
+L_NEG_NOTNOT: acc = -(acc != 0.0); ip++; BC_NEXT();
+L_FUNC0:   *sp++ = acc; acc = ((double(*)(void))ip->u.fn)(); ip++; BC_NEXT();
+L_FUNC1:   acc = ((double(*)(double))ip->u.fn)(acc); ip++; BC_NEXT();
+L_FUNC2:   { double a0 = *--sp; acc = ((double(*)(double,double))ip->u.fn)(a0, acc); ip++; BC_NEXT(); }
+L_FUNC3:   { double a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double))ip->u.fn)(a0, a1, acc); ip++; BC_NEXT(); }
+L_FUNC4:   { double a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double))ip->u.fn)(a0, a1, a2, acc); ip++; BC_NEXT(); }
+L_FUNC5:   { double a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double,double))ip->u.fn)(a0, a1, a2, a3, acc); ip++; BC_NEXT(); }
+L_FUNC6:   { double a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double,double,double))ip->u.fn)(a0, a1, a2, a3, a4, acc); ip++; BC_NEXT(); }
+L_FUNC7:   { double a5 = *--sp, a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double,double,double,double))ip->u.fn)(a0, a1, a2, a3, a4, a5, acc); ip++; BC_NEXT(); }
+L_CLOS0:   *sp++ = acc; acc = ((double(*)(void*))ip->u.fn)(ip[1].u.ctx); ip += 2; BC_NEXT();
+L_CLOS1:   acc = ((double(*)(void*,double))ip->u.fn)(ip[1].u.ctx, acc); ip += 2; BC_NEXT();
+L_CLOS2:   { double a0 = *--sp; acc = ((double(*)(void*,double,double))ip->u.fn)(ip[1].u.ctx, a0, acc); ip += 2; BC_NEXT(); }
+L_CLOS3:   { double a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, acc); ip += 2; BC_NEXT(); }
+L_CLOS4:   { double a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, acc); ip += 2; BC_NEXT(); }
+L_CLOS5:   { double a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, a3, acc); ip += 2; BC_NEXT(); }
+L_CLOS6:   { double a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, a3, a4, acc); ip += 2; BC_NEXT(); }
+L_CLOS7:   { double a5 = *--sp, a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, a3, a4, a5, acc); ip += 2; BC_NEXT(); }
+    #undef BC_NEXT
+#else
+    (void)out_table;
+    if (!p) return 0.0;
+    double local_stk[64];
+    double *stk = (p->max_stack <= 64) ? local_stk : (double *)malloc((size_t)(p->max_stack + 1) * sizeof(double));
+    if (!stk) return NAN;
+    double *sp = stk;
+    double acc = 0.0;
+    const te_bc_op *ip = p->ops;
+    for (;;) {
+        switch (ip->op) {
+            case BC_HALT:
+                if (stk != local_stk) free(stk);
+                return acc;
+            case BC_FIRST_CONST: acc = ip->u.imm; ip++; break;
+            case BC_FIRST_VAR:   acc = *ip->u.var; ip++; break;
+            case BC_FIRST_FUNC0: acc = ((double(*)(void))ip->u.fn)(); ip++; break;
+            case BC_FIRST_CLOS0: acc = ((double(*)(void*))ip->u.fn)(ip[1].u.ctx); ip += 2; break;
+            case BC_CONST:   *sp++ = acc; acc = ip->u.imm; ip++; break;
+            case BC_VAR:     *sp++ = acc; acc = *ip->u.var; ip++; break;
+            case BC_ADD_C:   acc += ip->u.imm; ip++; break;
+            case BC_SUB_C:   acc -= ip->u.imm; ip++; break;
+            case BC_RSUB_C:  acc = ip->u.imm - acc; ip++; break;
+            case BC_MUL_C:   acc *= ip->u.imm; ip++; break;
+            case BC_DIV_C:   acc /= ip->u.imm; ip++; break;
+            case BC_RDIV_C:  acc = ip->u.imm / acc; ip++; break;
+            case BC_POW_C:   acc = pow(acc, ip->u.imm); ip++; break;
+            case BC_ADD_V:   acc += *ip->u.var; ip++; break;
+            case BC_SUB_V:   acc -= *ip->u.var; ip++; break;
+            case BC_MUL_V:   acc *= *ip->u.var; ip++; break;
+            case BC_DIV_V:   acc /= *ip->u.var; ip++; break;
+            case BC_ADD:     acc = *--sp + acc; ip++; break;
+            case BC_SUB:     acc = *--sp - acc; ip++; break;
+            case BC_MUL:     acc = *--sp * acc; ip++; break;
+            case BC_DIV:     acc = *--sp / acc; ip++; break;
+            case BC_MOD:     acc = fmod(*--sp, acc); ip++; break;
+            case BC_POW:     acc = pow(*--sp, acc); ip++; break;
+            case BC_COMMA:   --sp; ip++; break;
+            case BC_GT:      acc = (*--sp > acc); ip++; break;
+            case BC_GE:      acc = (*--sp >= acc); ip++; break;
+            case BC_LT:      acc = (*--sp < acc); ip++; break;
+            case BC_LE:      acc = (*--sp <= acc); ip++; break;
+            case BC_EQ:      acc = (*--sp == acc); ip++; break;
+            case BC_NEQ:     acc = (*--sp != acc); ip++; break;
+            case BC_AND:     { double lhs = *--sp; acc = (lhs != 0.0 && acc != 0.0); ip++; break; }
+            case BC_OR:      { double lhs = *--sp; acc = (lhs != 0.0 || acc != 0.0); ip++; break; }
+            case BC_NEG:     acc = -acc; ip++; break;
+            case BC_FABS:    acc = fabs(acc); ip++; break;
+            case BC_SQRT:    acc = sqrt(acc); ip++; break;
+            case BC_SIN:     acc = sin(acc); ip++; break;
+            case BC_COS:     acc = cos(acc); ip++; break;
+            case BC_EXP:     acc = exp(acc); ip++; break;
+            case BC_LOG:     acc = log(acc); ip++; break;
+            case BC_LOG10:   acc = log10(acc); ip++; break;
+            case BC_FLOOR:   acc = floor(acc); ip++; break;
+            case BC_CEIL:    acc = ceil(acc); ip++; break;
+            case BC_NOT:     acc = (acc == 0.0); ip++; break;
+            case BC_NOTNOT:  acc = (acc != 0.0); ip++; break;
+            case BC_NEG_NOT:    acc = -(acc == 0.0); ip++; break;
+            case BC_NEG_NOTNOT: acc = -(acc != 0.0); ip++; break;
+            case BC_FUNC0:   *sp++ = acc; acc = ((double(*)(void))ip->u.fn)(); ip++; break;
+            case BC_FUNC1:   acc = ((double(*)(double))ip->u.fn)(acc); ip++; break;
+            case BC_FUNC2:   { double a0 = *--sp; acc = ((double(*)(double,double))ip->u.fn)(a0, acc); ip++; break; }
+            case BC_FUNC3:   { double a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double))ip->u.fn)(a0, a1, acc); ip++; break; }
+            case BC_FUNC4:   { double a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double))ip->u.fn)(a0, a1, a2, acc); ip++; break; }
+            case BC_FUNC5:   { double a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double,double))ip->u.fn)(a0, a1, a2, a3, acc); ip++; break; }
+            case BC_FUNC6:   { double a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double,double,double))ip->u.fn)(a0, a1, a2, a3, a4, acc); ip++; break; }
+            case BC_FUNC7:   { double a5 = *--sp, a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(double,double,double,double,double,double,double))ip->u.fn)(a0, a1, a2, a3, a4, a5, acc); ip++; break; }
+            case BC_CLOS0:   *sp++ = acc; acc = ((double(*)(void*))ip->u.fn)(ip[1].u.ctx); ip += 2; break;
+            case BC_CLOS1:   acc = ((double(*)(void*,double))ip->u.fn)(ip[1].u.ctx, acc); ip += 2; break;
+            case BC_CLOS2:   { double a0 = *--sp; acc = ((double(*)(void*,double,double))ip->u.fn)(ip[1].u.ctx, a0, acc); ip += 2; break; }
+            case BC_CLOS3:   { double a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, acc); ip += 2; break; }
+            case BC_CLOS4:   { double a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, acc); ip += 2; break; }
+            case BC_CLOS5:   { double a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, a3, acc); ip += 2; break; }
+            case BC_CLOS6:   { double a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, a3, a4, acc); ip += 2; break; }
+            case BC_CLOS7:   { double a5 = *--sp, a4 = *--sp, a3 = *--sp, a2 = *--sp, a1 = *--sp, a0 = *--sp; acc = ((double(*)(void*,double,double,double,double,double,double,double))ip->u.fn)(ip[1].u.ctx, a0, a1, a2, a3, a4, a5, acc); ip += 2; break; }
+            default:
+                if (stk != local_stk) free(stk);
+                return NAN;
+        }
+    }
+#endif
+}
+
+static te_expr *bc_wrap(te_expr *root) {
+    if (!root || TYPE_MASK(root->type) == TE_CONSTANT || TYPE_MASK(root->type) == TE_VARIABLE) {
+        return root;
+    }
+    te_bc_builder b;
+    memset(&b, 0, sizeof(b));
+    te_bc_val halt;
+    memset(&halt, 0, sizeof(halt));
+    if (!bc_compile_node(root, &b) || !bc_emit(&b, BC_HALT, halt, 0)) {
+        free(b.opcodes);
+        free(b.vals);
+        return root;
+    }
+    te_bc_prog *p = (te_bc_prog *)malloc(sizeof(te_bc_prog) + (size_t)b.len * sizeof(te_bc_op));
+    if (!p) {
+        free(b.opcodes);
+        free(b.vals);
+        return root;
+    }
+    p->len = b.len;
+    p->max_stack = b.max_stack;
+#if TE_USE_THREADED_VM
+    const void *const *table = NULL;
+    bc_eval_impl(NULL, &table);
+    for (int i = 0; i < b.len; ++i) {
+        p->ops[i].target = table[b.opcodes[i]];
+        p->ops[i].u = b.vals[i];
+    }
+#else
+    for (int i = 0; i < b.len; ++i) {
+        p->ops[i].op = b.opcodes[i];
+        p->ops[i].u = b.vals[i];
+    }
+#endif
+    free(b.opcodes);
+    free(b.vals);
+    te_expr *wrap = (te_expr *)calloc(1, sizeof(te_expr));
+    if (!wrap) {
+        free(p);
+        return root;
+    }
+    wrap->type = TE_BYTECODE;
+    wrap->function = p;
+    te_free(root);
+    return wrap;
+}
+
 double te_eval(const te_expr *n) {
     if (!n) return NAN;
 
     switch(TYPE_MASK(n->type)) {
+        case TE_BYTECODE: return bc_eval_impl((const te_bc_prog *)n->function, NULL);
         case TE_CONSTANT: return n->value;
         case TE_VARIABLE: return *n->bound;
 
@@ -718,6 +1158,7 @@ te_expr *te_compile(const char *expression, const te_variable *variables, int va
     }
 
     optimize(root);
+    root = bc_wrap(root);
     if (error) *error = 0;
     return root;
 }
@@ -735,6 +1176,7 @@ static void pn (const te_expr *n, int depth) {
     printf("%*s", depth, "");
 
     switch(TYPE_MASK(n->type)) {
+    case TE_BYTECODE: printf("bytecode(len=%d)\n", ((const te_bc_prog *)n->function)->len); break;
     case TE_CONSTANT: printf("%f\n", n->value); break;
     case TE_VARIABLE: printf("bound %p\n", n->bound); break;
 
