@@ -992,6 +992,7 @@ void test_number() {
             const double expected = strtod(tiny[j], 0);
             const double got = te_interp(tiny[j], &err);
             const int ok = err == 0 &&
+                (got == 0.0) == (expected == 0.0) &&
                 fabs(got - expected) <= 1e-14 * fabs(expected) + 1e-322;
             lok(ok);
             if (!ok) printf("FAILED: %s => %.17g, expected %.17g (err=%d)\n",
