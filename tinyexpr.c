@@ -531,7 +531,7 @@ static te_expr *power(state *s) {
 
     if (s->depth >= TE_MAX_DEPTH) {
         s->type = TOK_ERROR;
-        return NULL;
+        return new_expr(0, 0);
     }
     /* Never lowered, so this limits total operands and thus tree height. */
     s->depth++;

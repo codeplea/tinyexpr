@@ -864,6 +864,26 @@ void test_depth() {
         lok(ok ? (err == 0 && r == depth + 1) : (err != 0 && r != r));
         free(expr);
     }
+
+    /* Exactly 512 operands is fine. One more is an error, reported at the
+     * operand that went over the limit. */
+    {
+        char expr[513 * 2];
+        int err;
+        double r;
+
+        for (i = 0; i < 513; ++i) memcpy(expr + i * 2, "1+", 2);
+
+        expr[1025] = '\0';
+        r = te_interp(expr, &err);
+        lok(r != r);
+        lok(err == 1025);
+
+        expr[1023] = '\0';
+        r = te_interp(expr, &err);
+        lok(r == 512);
+        lok(err == 0);
+    }
 }
 
 
