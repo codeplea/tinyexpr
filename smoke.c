@@ -901,10 +901,10 @@ void test_number() {
             const double expected = strtod(expr, 0);
             int err;
             const double got = te_interp(expr, &err);
-            /* The small absolute slack covers subnormals, where scaling by
-             * pow() legitimately differs from strtod by more than a ulp. */
+            /* The tiny absolute slack covers subnormals, where a single ulp
+             * is a large relative error. */
             const int ok = err == 0 && (got == expected ||
-                fabs(got - expected) <= 1e-14 * fabs(expected) + 1e-304);
+                fabs(got - expected) <= 1e-14 * fabs(expected) + 1e-322);
             lok(ok);
             if (!ok) printf("FAILED: %s => %.17g, expected %.17g (err=%d)\n",
                 expr, got, expected, err);
@@ -946,6 +946,26 @@ void test_number() {
         }
         lok(te_interp("0.1+0.2==0.3", 0) == 0.0);
         lok(te_interp("0.1+0.2", 0) == 0.1 + 0.2);
+    }
+
+    /* Literals near the bottom of the double range, where scaling by a single
+     * pow(10, -n) underflowed and gave 0 or a badly wrong value. */
+    {
+        const char *tiny[] = {
+            "2.2250738585072014e-308", "9.8765432109876543e-305",
+            "4.9406564584124654e-324", "1e-310", "1e-400"
+        };
+        int j;
+        for (j = 0; j < (int)(sizeof(tiny) / sizeof(*tiny)); ++j) {
+            int err;
+            const double expected = strtod(tiny[j], 0);
+            const double got = te_interp(tiny[j], &err);
+            const int ok = err == 0 &&
+                fabs(got - expected) <= 1e-14 * fabs(expected) + 1e-322;
+            lok(ok);
+            if (!ok) printf("FAILED: %s => %.17g, expected %.17g (err=%d)\n",
+                tiny[j], got, expected, err);
+        }
     }
 }
 

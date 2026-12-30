@@ -335,6 +335,11 @@ static double parse_number(state *s) {
 
         /* The zero check keeps a huge exponent from producing 0 * inf. */
         if (exponent && value != 0.0) {
+            if (exponent < -307) {
+                /* pow(10, exponent) would underflow, so scale in two steps. */
+                value *= 1e-300;
+                exponent += 300;
+            }
             if (exponent < 0 && exponent >= -22) {
                 value /= exact_pow10[-exponent];
             } else {
