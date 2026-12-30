@@ -821,8 +821,8 @@ void test_logic() {
 
 
 void test_depth() {
-    /* Expressions nested deeper than TE_MAX_DEPTH must fail cleanly
-     * instead of overflowing the stack. */
+    /* Expressions with more than TE_MAX_DEPTH operands, nested or chained,
+     * must fail cleanly instead of overflowing the stack. */
     int depths[] = {100, 400, 1000, 5000};
     int i;
     for (i = 0; i < (int)(sizeof(depths) / sizeof(int)); ++i) {
@@ -851,6 +851,17 @@ void test_depth() {
 
         r = te_interp(expr, &err);
         lok(ok ? (err == 0) : (err != 0 && r != r));
+        free(expr);
+
+        /* 1+1+1+ ... 1 */
+        expr = malloc(depth * 2 + 2);
+        if (!expr) { lok(0); continue; }
+        for (j = 0; j < depth; ++j) memcpy(expr + j * 2, "1+", 2);
+        expr[depth * 2] = '1';
+        expr[depth * 2 + 1] = '\0';
+
+        r = te_interp(expr, &err);
+        lok(ok ? (err == 0 && r == depth + 1) : (err != 0 && r != r));
         free(expr);
     }
 }

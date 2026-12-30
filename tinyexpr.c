@@ -533,9 +533,9 @@ static te_expr *power(state *s) {
         s->type = TOK_ERROR;
         return NULL;
     }
+    /* Never lowered, so this limits total operands and thus tree height. */
     s->depth++;
     te_expr *ret = base(s);
-    s->depth--;
 
     if (f) ret = new_fun(TE_FUNCTION1 | TE_FLAG_PURE, f, ret, NULL);
 
